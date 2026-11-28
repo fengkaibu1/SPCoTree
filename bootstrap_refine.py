@@ -405,6 +405,122 @@ class StageTransitionDetector:
             }
         }
 
+
+class DriftTransitionDetector:
+    """
+    Detects concept drift during Stage 2 (parameter refinement) and signals a
+    transition back to Stage 1 (structure learning).
+
+    While ``StageTransitionDetector`` watches the *structure* for convergence
+    (Stage 1 -> Stage 2), this class watches *predictive accuracy* during
+    Stage 2 for a statistically significant degradation that indicates the
+    frozen structure learned in Stage 1 no longer fits the data (Stage 2 ->
+    Stage 1). It follows the design in the paper's drift-detection criterion:
+
+        A_global - A_recent >= eps_drift,
+        eps_drift = sqrt( ln(1/delta_drift) / (2 * w) )
+
+    where ``A_recent`` is the accuracy over the most recent ``w`` instances
+    and ``A_global`` is the cumulative accuracy since the current Stage 2
+    segment began. Unlike the information-gain Hoeffding bound used for
+    splitting/pruning, this bound is applied to a plain accuracy difference
+    (a quantity bounded in [0, 1]), so no log2(num_classes) range factor is
+    applied here -- that factor is specific to entropy-based information
+    gain, not to raw accuracy.
+
+    A fresh instance of this detector should be created each time Stage 2
+    begins (i.e., do not reuse one across multiple Stage 1 <-> Stage 2
+    cycles), since both the recent-window buffer and the global accuracy
+    accumulator are defined relative to "since Stage 2 began".
+    """
+
+    def __init__(self, w: int = 500, delta_drift: float = 0.01):
+        if w <= 0:
+            raise ValueError("w (window size) must be positive")
+        if not (0 < delta_drift < 1):
+            raise ValueError("delta_drift must be in (0, 1)")
+
+        self.w = w
+        self.delta_drift = delta_drift
+
+        # Sliding window of the most recent w per-instance correctness
+        # indicators (1 = correct, 0 = incorrect), used for A_recent.
+        self._recent_window = deque(maxlen=w)
+
+        # Running totals since this Stage 2 segment began, used for
+        # A_global. Kept separately from the window so A_global reflects
+        # *all* instances seen in Stage 2, not just the last w.
+        self._global_correct = 0
+        self._global_count = 0
+
+        self.reverted = False
+        self.revert_step = None  # instance index (within this Stage 2 segment) at which reversion triggered
+        self._step_count = 0
+
+    def update(self, correctness) -> None:
+        """
+        Record the correctness of one or more predictions made during Stage 2.
+
+        Args:
+            correctness: a single 0/1 (or bool) value, or an array-like of
+                per-instance 0/1 values (e.g. ``(y_pred == y_true).astype(int)``
+                for a whole batch), appended to the stream in order.
+        """
+        values = np.atleast_1d(np.asarray(correctness, dtype=float))
+        for v in values:
+            v = float(v)
+            self._recent_window.append(v)
+            self._global_correct += v
+            self._global_count += 1
+            self._step_count += 1
+
+    def _epsilon_drift(self) -> float:
+        return float(np.sqrt(np.log(1.0 / self.delta_drift) / (2.0 * self.w)))
+
+    def should_revert(self) -> bool:
+        """
+        Check whether the drift criterion is met.
+
+        Returns False during the warm-up period (fewer than w instances
+        seen since Stage 2 began, i.e. the recent window is not yet full)
+        since A_recent is not yet a reliable w-sample estimate, and the
+        comparison would also be biased by overlap with A_global.
+        """
+        if self.reverted:
+            return False  # a detector instance only ever fires once
+        if len(self._recent_window) < self.w:
+            return False  # warm-up: window not yet full
+
+        a_recent = float(np.mean(self._recent_window))
+        a_global = self._global_correct / self._global_count
+        eps_drift = self._epsilon_drift()
+
+        if (a_global - a_recent) >= eps_drift:
+            self.reverted = True
+            self.revert_step = self._step_count
+            return True
+        return False
+
+    def get_status_report(self) -> Dict[str, Any]:
+        """Generate a status report for monitoring/debugging, mirroring the
+        style of StageTransitionDetector.get_status_report()."""
+        a_recent = float(np.mean(self._recent_window)) if self._recent_window else None
+        a_global = (self._global_correct / self._global_count) if self._global_count else None
+        return {
+            "step_count": self._step_count,
+            "window_filled": len(self._recent_window) >= self.w,
+            "a_recent": a_recent,
+            "a_global": a_global,
+            "epsilon_drift": self._epsilon_drift(),
+            "reverted": self.reverted,
+            "revert_step": self.revert_step,
+            "parameters": {
+                "w": self.w,
+                "delta_drift": self.delta_drift,
+            },
+        }
+
+
 class TreeStateTracker:
     """
     Interface for extracting relevant state information from DFDT Tree objects.
